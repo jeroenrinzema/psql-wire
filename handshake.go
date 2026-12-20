@@ -23,11 +23,15 @@ import (
 // and one GSSENCRequest (in either order) before its startup or cancel
 // message. A repeated encryption request is not negotiated again: it is
 // returned as the connection version, which is then rejected as an
-// unsupported protocol version.
+// unsupported protocol version. Once either encryption has been established
+// the other one is no longer negotiated.
+//
+// The returned connection is encrypted when TLS or GSSAPI encryption has been
+// established.
 func (srv *Server) Handshake(conn net.Conn) (_ net.Conn, version types.Version, reader *buffer.Reader, err error) {
 	reader = buffer.NewReader(srv.logger, conn, srv.BufferedMsgSize)
 
-	var sslDone, gssDone, upgraded bool
+	var sslDone, gssDone, upgraded, gssEncrypted bool
 	for {
 		version, err = srv.readVersion(reader)
 		if err != nil {
@@ -35,14 +39,7 @@ func (srv *Server) Handshake(conn net.Conn) (_ net.Conn, version types.Version, 
 		}
 
 		if version == types.VersionGSSENC && !gssDone {
-			// TODO: support GSS encryption
-			//
-			// `psql-wire` currently does not support GSS encrypted connections. The GSS
-			// authentication API is supported inside the PostgreSQL wire protocol and
-			// API's should be made available to support these type of connections.
-			// https://www.postgresql.org/docs/current/gssapi-auth.html
-			// https://www.postgresql.org/docs/current/protocol-flow.html#id-1.10.6.7.13
-			_, err = conn.Write([]byte{'N'})
+			conn, reader, gssEncrypted, err = srv.potentialGSSEncryption(conn, reader)
 			if err != nil {
 				return conn, version, reader, err
 			}
@@ -51,7 +48,8 @@ func (srv *Server) Handshake(conn net.Conn) (_ net.Conn, version types.Version, 
 			continue
 		}
 
-		if version == types.VersionSSLRequest && !sslDone {
+		// TLS cannot be negotiated inside a GSSAPI encrypted connection.
+		if version == types.VersionSSLRequest && !sslDone && !gssEncrypted {
 			conn, reader, upgraded, err = srv.potentialConnUpgrade(conn, reader)
 			if err != nil {
 				return conn, version, reader, err
@@ -74,7 +72,7 @@ func (srv *Server) Handshake(conn net.Conn) (_ net.Conn, version types.Version, 
 		return conn, version, reader, fmt.Errorf("client is requesting nil TLS, but the server mandates TLS")
 	}
 
-	if version == types.VersionCancel && sslDone && !upgraded {
+	if version == types.VersionCancel && sslDone && !upgraded && !gssEncrypted {
 		return conn, version, reader, errors.New("unexpected cancel version after upgrading the client connection")
 	}
 

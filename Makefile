@@ -39,7 +39,12 @@ lint: | $(GOLANGCI_LINT) ; $(info $(M) running golint…) @ ## Run the project l
 
 .PHONY: test
 test: ## Run all tests
-	$Q $(GO) test ./... -timeout 20s -race
+	$Q $(GO) test ./... -skip '^TestLibpq$$' -timeout 20s -race
+	$Q $(GO) test ./pkg/krb5/ -run '^TestLibpq$$' -count=1 -timeout 2m -race
+
+.PHONY: test-e2e
+test-e2e: ## Run the end-to-end tests running clients inside containers (requires Docker)
+	$Q $(GO) test -tags e2e -run Container ./pkg/krb5/ -count=1 -timeout 10m -race
 
 .PHONY: generate
 generate: | $(TOOLS) ; $(info $(M) running go generate…) @ ## Run go generate

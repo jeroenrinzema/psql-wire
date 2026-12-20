@@ -20,6 +20,12 @@ const (
 	// authClearTextPassword is a authentication type used to tell the client to identify
 	// itself by sending the password in clear text to the Postgres server.
 	authClearTextPassword authType = 3
+	// authGSS is a authentication type used to tell the client to start a
+	// GSSAPI authentication exchange.
+	authGSS authType = 7
+	// authGSSContinue carries a GSSAPI token in response to a GSSResponse
+	// message sent by the client.
+	authGSSContinue authType = 8
 )
 
 // AuthStrategy represents an authentication strategy used to authenticate a user.

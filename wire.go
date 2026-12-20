@@ -134,6 +134,7 @@ type Server struct {
 	TLSConfig        *tls.Config
 	ClientAuth       tls.ClientAuthType
 	WrapConn         WrapConnFn
+	GSSAcceptor      GSSAcceptor
 	parse            ParseFn
 	Session          SessionHandler
 	Statements       func() StatementCache
@@ -251,6 +252,8 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 		state := tlsConn.ConnectionState()
 		ctx = setTLSConnectionState(ctx, &state)
 	}
+
+	ctx = setGSSConnInfo(ctx, conn)
 
 	if srv.WrapConn != nil {
 		conn, err = srv.WrapConn(ctx, conn)

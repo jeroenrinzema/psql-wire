@@ -50,11 +50,31 @@ jobs:
           path: ./bin
           key: ${{ runner.os }}-go-${{ steps.go.outputs.go-version }}-bin-${{ hashFiles('**/go.sum', 'Makefile') }}
 
+      - name: Install MIT Kerberos and psql
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends krb5-kdc krb5-admin-server krb5-user postgresql-client
+
       - name: Run tests
         run: make test
+        env:
+          PSQL_WIRE_REQUIRE_KRB5: "1"
 
       - name: Cache bin
         uses: actions/cache@v3
         with:
           path: ./bin
           key: ${{ runner.os }}-go-${{ steps.go.outputs.go-version }}-bin-${{ hashFiles('**/go.sum', 'Makefile') }}
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: "stable"
+
+      - name: Run end-to-end tests
+        run: make test-e2e
