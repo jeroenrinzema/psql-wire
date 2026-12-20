@@ -1093,8 +1093,8 @@ func TestServerShutdownInfiniteTimeoutWithActiveConnection(t *testing.T) {
 
 	// Verify shutdown doesn't complete immediately
 	select {
-	case <-shutdownDone:
-		t.Error("Shutdown completed too quickly - should wait for active connection")
+	case err := <-shutdownDone:
+		t.Errorf("Shutdown completed too quickly - should wait for active connection: %v", err)
 	case <-time.After(100 * time.Millisecond):
 		// Good - shutdown is waiting
 	}

@@ -9,15 +9,17 @@ type ServerErrFieldType byte
 
 // http://www.postgresql.org/docs/current/static/protocol-error-fields.html
 const (
-	ServerErrFieldSeverity       ServerErrFieldType = 'S'
-	ServerErrFieldSQLState       ServerErrFieldType = 'C'
-	ServerErrFieldMsgPrimary     ServerErrFieldType = 'M'
-	ServerErrFieldDetail         ServerErrFieldType = 'D'
-	ServerErrFieldHint           ServerErrFieldType = 'H'
-	ServerErrFieldSrcFile        ServerErrFieldType = 'F'
-	ServerErrFieldSrcLine        ServerErrFieldType = 'L'
-	ServerErrFieldSrcFunction    ServerErrFieldType = 'R'
-	ServerErrFieldConstraintName ServerErrFieldType = 'n'
+	ServerErrFieldSeverity            ServerErrFieldType = 'S'
+	ServerErrFieldSeverityUnlocalized ServerErrFieldType = 'V'
+	ServerErrFieldSQLState            ServerErrFieldType = 'C'
+	ServerErrFieldMsgPrimary          ServerErrFieldType = 'M'
+	ServerErrFieldDetail              ServerErrFieldType = 'D'
+	ServerErrFieldHint                ServerErrFieldType = 'H'
+	ServerErrFieldPosition            ServerErrFieldType = 'P'
+	ServerErrFieldSrcFile             ServerErrFieldType = 'F'
+	ServerErrFieldSrcLine             ServerErrFieldType = 'L'
+	ServerErrFieldSrcFunction         ServerErrFieldType = 'R'
+	ServerErrFieldConstraintName      ServerErrFieldType = 'n'
 )
 
 //go:generate stringer -type=PrepareType
