@@ -260,6 +260,9 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 		if conn == nil {
 			return errors.New("WrapConn returned a nil connection")
 		}
+		// The terminate handler and this function both close the
+		// connection; the wrapped connection is closed only once.
+		conn = &closeOnceConn{Conn: conn}
 		defer conn.Close() //nolint:errcheck
 	}
 
@@ -339,6 +342,19 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
 	ctx = context.WithValue(ctx, sessionKey, session)
 
 	return session.consumeCommands(ctx, conn, reader, writer)
+}
+
+// closeOnceConn closes the embedded connection at most once and returns the
+// result of that close to every caller.
+type closeOnceConn struct {
+	net.Conn
+	once sync.Once
+	err  error
+}
+
+func (c *closeOnceConn) Close() error {
+	c.once.Do(func() { c.err = c.Conn.Close() })
+	return c.err
 }
 
 // Close gracefully closes the underlaying Postgres server.

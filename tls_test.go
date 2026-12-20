@@ -348,12 +348,12 @@ func TestTLSClientCertificate(t *testing.T) {
 	assert.Equal(t, int32(2), verified.Load())
 }
 
-// countingConn counts the bytes written through it and whether it has been
-// closed.
+// countingConn counts the bytes written through it and the number of times it
+// has been closed.
 type countingConn struct {
 	net.Conn
 	written atomic.Int64
-	closed  atomic.Bool
+	closes  atomic.Int32
 }
 
 func (c *countingConn) Write(b []byte) (int, error) {
@@ -363,7 +363,7 @@ func (c *countingConn) Write(b []byte) (int, error) {
 }
 
 func (c *countingConn) Close() error {
-	c.closed.Store(true)
+	c.closes.Add(1)
 	return c.Conn.Close()
 }
 
@@ -426,7 +426,10 @@ func TestWrapConn(t *testing.T) {
 		result := receive(t, conns)
 		assert.False(t, result.authBefore, "connection wrapped after authentication")
 		assert.Empty(t, conns, "connection wrapped more than once")
-		assert.Eventually(t, result.conn.closed.Load, 5*time.Second, 10*time.Millisecond, "wrapped connection not closed")
+		closed := func() bool { return result.conn.closes.Load() > 0 }
+		assert.Eventually(t, closed, 5*time.Second, 10*time.Millisecond, "wrapped connection not closed")
+		closedTwice := func() bool { return result.conn.closes.Load() > 1 }
+		assert.Never(t, closedTwice, 200*time.Millisecond, 10*time.Millisecond, "wrapped connection closed more than once")
 		assert.Positive(t, result.conn.written.Load(), "server did not write through the wrapped connection")
 		return result
 	}

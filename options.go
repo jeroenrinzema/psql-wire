@@ -313,13 +313,14 @@ func TLSConfig(config *tls.Config) OptionFn {
 type WrapConnFn func(ctx context.Context, conn net.Conn) (net.Conn, error)
 
 // WrapConn sets a function that is called once for every client connection
-// after the transport has been negotiated, that is after the TLS handshake if
-// the client requested TLS, and before the client is authenticated. The given
+// that sends a startup message (cancel requests are not wrapped), after the
+// transport has been negotiated, that is after the TLS handshake if the client
+// requested TLS, and before the client is authenticated. The given
 // connection is the [*tls.Conn] for TLS connections. The context carries the
 // [RemoteAddress] and [TLSConnectionState].
 //
 // The returned connection is used for all subsequent writes to the client and
-// is closed once the connection is done, which allows callers to track
+// is closed exactly once when the connection is done, which allows callers to track
 // connections and write messages to clients above the TLS layer, for example
 // a notice before shutting down. Reads keep using the buffered reader created
 // on the negotiated connection. Returning an error closes the connection; the

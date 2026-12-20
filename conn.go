@@ -59,9 +59,10 @@ func setTLSConnectionState(ctx context.Context, state *tls.ConnectionState) cont
 // available to the authentication strategy, the session middleware and the
 // query handlers.
 //
-// PeerCertificates holds whatever the client presented; only VerifiedChains is
-// verified, and only when the [TLSConfig] ClientAuth verifies certificates or
-// the caller verifies them in VerifyConnection.
+// PeerCertificates holds whatever the client presented. VerifiedChains is only
+// populated when the [TLSConfig] ClientAuth is [tls.VerifyClientCertIfGiven] or
+// [tls.RequireAndVerifyClientCert]; certificates verified by the caller in
+// VerifyPeerCertificate or VerifyConnection are not reflected in it.
 func TLSConnectionState(ctx context.Context) *tls.ConnectionState {
 	val := ctx.Value(ctxTLSConnectionState)
 	if val == nil {
