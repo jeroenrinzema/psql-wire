@@ -50,6 +50,35 @@ wire.SetAttribute(ctx, "tenant_id", "tenant-123")
 tenantID, ok := wire.GetAttribute(ctx, "tenant_id")
 ```
 
+## GSSAPI encryption
+
+Clients such as `psql` can encrypt connections using GSSAPI (`gssencmode=require`)
+instead of TLS. Enable it with `wire.GSSEncryption` and a `wire.GSSAcceptor`. The
+`pkg/krb5` package provides a Kerberos V5 acceptor which authenticates clients using
+the service keys inside a keytab:
+
+```go
+kt, err := keytab.Load("/etc/postgres.keytab") // github.com/jcmturner/gokrb5/v8/keytab
+if err != nil {
+	return err
+}
+
+acceptor := krb5.NewAcceptor(kt)
+server, err := wire.NewServer(handler,
+	wire.GSSEncryption(acceptor),
+	wire.SessionAuthStrategy(wire.GSSAuth(acceptor, func(ctx context.Context, database, username, principal string) (context.Context, bool, error) {
+		return ctx, principal == username+"@EXAMPLE.COM", nil
+	})),
+)
+```
+
+`wire.GSSAuth` works like the PostgreSQL `gss` authentication method: on GSSAPI encrypted
+connections it validates the principal established during encryption, on other
+connections it runs a GSSAPI authentication exchange. Pass a `nil` acceptor to only accept
+GSSAPI encrypted connections. The authenticated principal is available through
+`wire.GSSPrincipal(ctx)` and `wire.GSSEncrypted(ctx)` reports whether the connection is
+encrypted.
+
 ## Writing materialized rows
 
 Use `wire.WriteRows(writer, rows)` to write a `[][]any` result in order. It uses

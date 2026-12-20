@@ -16,6 +16,8 @@ const (
 	ctxServerMetadata
 	ctxRemoteAddr
 	ctxTLSConnectionState
+	ctxGSSPrincipal
+	ctxGSSEncrypted
 )
 
 // setTypeInfo constructs a new Postgres type connection info for the given value

@@ -316,8 +316,9 @@ type WrapConnFn func(ctx context.Context, conn net.Conn) (net.Conn, error)
 // that sends a startup message (cancel requests are not wrapped), after the
 // transport has been negotiated, that is after the TLS handshake if the client
 // requested TLS, and before the client is authenticated. The given
-// connection is the [*tls.Conn] for TLS connections. The context carries the
-// [RemoteAddress] and [TLSConnectionState].
+// connection is the [*tls.Conn] for TLS connections and encrypts writes for
+// GSSAPI encrypted connections. The context carries the [RemoteAddress],
+// [TLSConnectionState], [GSSPrincipal] and [GSSEncrypted].
 //
 // The returned connection is used for all subsequent writes to the client and
 // is closed exactly once when the connection is done, which allows callers to track
@@ -328,6 +329,21 @@ type WrapConnFn func(ctx context.Context, conn net.Conn) (net.Conn, error)
 func WrapConn(fn WrapConnFn) OptionFn {
 	return func(srv *Server) error {
 		srv.WrapConn = fn
+		return nil
+	}
+}
+
+// GSSEncryption enables GSSAPI session encryption. Clients sending a
+// GSSENCRequest establish a GSSAPI security context using a context
+// constructed by the given acceptor, after which the startup message and all
+// subsequent data are encrypted using the context. Without this option
+// GSSENCRequests are declined. The authenticated principal is available
+// through [GSSPrincipal]; use [GSSAuth] to authenticate clients using it.
+//
+// https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-GSSAPI
+func GSSEncryption(acceptor GSSAcceptor) OptionFn {
+	return func(srv *Server) error {
+		srv.GSSAcceptor = acceptor
 		return nil
 	}
 }
