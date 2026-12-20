@@ -9,10 +9,12 @@ func _() {
 	// Re-run the stringer command to generate them again.
 	var x [1]struct{}
 	_ = x[ServerErrFieldSeverity-83]
+	_ = x[ServerErrFieldSeverityUnlocalized-86]
 	_ = x[ServerErrFieldSQLState-67]
 	_ = x[ServerErrFieldMsgPrimary-77]
 	_ = x[ServerErrFieldDetail-68]
 	_ = x[ServerErrFieldHint-72]
+	_ = x[ServerErrFieldPosition-80]
 	_ = x[ServerErrFieldSrcFile-70]
 	_ = x[ServerErrFieldSrcLine-76]
 	_ = x[ServerErrFieldSrcFunction-82]
@@ -24,14 +26,16 @@ const (
 	_ServerErrFieldType_name_1 = "ServerErrFieldSrcFile"
 	_ServerErrFieldType_name_2 = "ServerErrFieldHint"
 	_ServerErrFieldType_name_3 = "ServerErrFieldSrcLineServerErrFieldMsgPrimary"
-	_ServerErrFieldType_name_4 = "ServerErrFieldSrcFunctionServerErrFieldSeverity"
-	_ServerErrFieldType_name_5 = "ServerErrFieldConstraintName"
+	_ServerErrFieldType_name_4 = "ServerErrFieldPosition"
+	_ServerErrFieldType_name_5 = "ServerErrFieldSrcFunctionServerErrFieldSeverity"
+	_ServerErrFieldType_name_6 = "ServerErrFieldSeverityUnlocalized"
+	_ServerErrFieldType_name_7 = "ServerErrFieldConstraintName"
 )
 
 var (
 	_ServerErrFieldType_index_0 = [...]uint8{0, 22, 42}
 	_ServerErrFieldType_index_3 = [...]uint8{0, 21, 45}
-	_ServerErrFieldType_index_4 = [...]uint8{0, 25, 47}
+	_ServerErrFieldType_index_5 = [...]uint8{0, 25, 47}
 )
 
 func (i ServerErrFieldType) String() string {
@@ -46,11 +50,15 @@ func (i ServerErrFieldType) String() string {
 	case 76 <= i && i <= 77:
 		i -= 76
 		return _ServerErrFieldType_name_3[_ServerErrFieldType_index_3[i]:_ServerErrFieldType_index_3[i+1]]
+	case i == 80:
+		return _ServerErrFieldType_name_4
 	case 82 <= i && i <= 83:
 		i -= 82
-		return _ServerErrFieldType_name_4[_ServerErrFieldType_index_4[i]:_ServerErrFieldType_index_4[i+1]]
+		return _ServerErrFieldType_name_5[_ServerErrFieldType_index_5[i]:_ServerErrFieldType_index_5[i+1]]
+	case i == 86:
+		return _ServerErrFieldType_name_6
 	case i == 110:
-		return _ServerErrFieldType_name_5
+		return _ServerErrFieldType_name_7
 	default:
 		return "ServerErrFieldType(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
