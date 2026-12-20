@@ -3,8 +3,10 @@ package wire
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"log/slog"
 	"net"
+	"reflect"
 	"regexp"
 	"strconv"
 	"time"
@@ -335,7 +337,7 @@ func WrapConn(fn WrapConnFn) OptionFn {
 
 // GSSEncryption enables GSSAPI session encryption. Clients sending a
 // GSSENCRequest establish a GSSAPI security context using a context
-// constructed by the given acceptor, after which the startup message and all
+// constructed by the non-nil acceptor, after which the startup message and all
 // subsequent data are encrypted using the context. Without this option
 // GSSENCRequests are declined. The authenticated principal is available
 // through [GSSPrincipal]; use [GSSAuth] to authenticate clients using it.
@@ -343,6 +345,10 @@ func WrapConn(fn WrapConnFn) OptionFn {
 // https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-GSSAPI
 func GSSEncryption(acceptor GSSAcceptor) OptionFn {
 	return func(srv *Server) error {
+		v := reflect.ValueOf(acceptor)
+		if acceptor == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+			return errors.New("GSSAPI encryption requires a non-nil acceptor")
+		}
 		srv.GSSAcceptor = acceptor
 		return nil
 	}

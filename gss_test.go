@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -28,6 +29,7 @@ var (
 	testGSSInit     = []byte("init")
 	testGSSContinue = []byte("continue")
 	testGSSDone     = []byte("done")
+	testGSSError    = []byte("rejected")
 	testGSSIdentity = []byte("principal=")
 )
 
@@ -55,7 +57,7 @@ func (ctx *testGSSContext) Accept(token []byte) ([]byte, bool, error) {
 		ctx.principal = string(token[len(testGSSIdentity):])
 		return testGSSDone, true, nil
 	default:
-		return nil, false, fmt.Errorf("unexpected token %q", token)
+		return testGSSError, false, fmt.Errorf("unexpected token %q", token)
 	}
 }
 
@@ -269,6 +271,140 @@ func gssEchoHandler(ctx context.Context, query Query) (PreparedStatements, error
 	return Prepared(statement), nil
 }
 
+func TestGSSReadInterruptedFrame(t *testing.T) {
+	t.Parallel()
+
+	var frames bytes.Buffer
+	client := &testGSSContext{}
+	for _, text := range []string{"abc", "def"} {
+		token, err := client.Wrap([]byte(text))
+		require.NoError(t, err)
+		require.NoError(t, writeGSSPacket(&frames, token))
+	}
+
+	for _, offset := range []int{0, 4} {
+		// Interrupt after a single byte of the header or body.
+		data := frames.Bytes()
+		source := io.MultiReader(bytes.NewReader(data[:offset]),
+			iotest.TimeoutReader(iotest.OneByteReader(bytes.NewReader(data[offset:]))))
+		conn, err := newGSSConn(nil, source, &testGSSContext{})
+		require.NoError(t, err)
+		buf := make([]byte, 6)
+		n, err := conn.Read(buf)
+		require.ErrorIs(t, err, iotest.ErrTimeout)
+		require.Zero(t, n)
+		_, err = io.ReadFull(conn, buf)
+		require.NoError(t, err)
+		require.Equal(t, "abcdef", string(buf))
+	}
+
+	conn, err := newGSSConn(nil, bytes.NewReader(frames.Bytes()[:5]), &testGSSContext{})
+	require.NoError(t, err)
+	_, err = conn.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+type testGSSConn struct {
+	net.Conn
+	input  io.Reader
+	output io.Writer
+}
+
+func (c testGSSConn) Read(p []byte) (int, error)  { return c.input.Read(p) }
+func (c testGSSConn) Write(p []byte) (int, error) { return c.output.Write(p) }
+
+type failingWrapContext struct{ testGSSContext }
+
+func (ctx *failingWrapContext) Wrap(p []byte) ([]byte, error) {
+	if ctx.sendSeq == 1 {
+		ctx.sendSeq++
+		return nil, io.ErrClosedPipe
+	}
+	return ctx.testGSSContext.Wrap(p)
+}
+
+func TestGSSWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wrap after buffered packet", func(t *testing.T) {
+		var output bytes.Buffer
+		conn, err := newGSSConn(testGSSConn{output: &output}, nil, &failingWrapContext{})
+		require.NoError(t, err)
+		n, err := conn.Write(make([]byte, conn.maxPlaintext+1))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.Zero(t, n)
+		n, err = conn.Write([]byte("next"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.Zero(t, n)
+		require.Zero(t, output.Len())
+	})
+
+	t.Run("partial flush", func(t *testing.T) {
+		// The first packet and only the length of the second reach the peer.
+		var output bytes.Buffer
+		dst := &limitedGSSWriter{remaining: gssMaxPacketSize + 4, output: &output}
+		conn, err := newGSSConn(testGSSConn{output: dst}, nil, &testGSSContext{})
+		require.NoError(t, err)
+		n, err := conn.Write(make([]byte, conn.maxPlaintext+1))
+		require.ErrorIs(t, err, io.ErrShortWrite)
+		require.Equal(t, conn.maxPlaintext, n)
+		dst.remaining = gssMaxPacketSize
+		n, err = conn.Write([]byte("next"))
+		require.ErrorIs(t, err, io.ErrShortWrite)
+		require.Zero(t, n)
+		require.Equal(t, gssMaxPacketSize+4, output.Len())
+	})
+}
+
+type limitedGSSWriter struct {
+	remaining int
+	output    *bytes.Buffer
+}
+
+func (w *limitedGSSWriter) Write(p []byte) (int, error) {
+	n, err := w.output.Write(p[:min(w.remaining, len(p))])
+	w.remaining -= n
+	if n < len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, err
+}
+
+func TestGSSConcurrentWrites(t *testing.T) {
+	t.Parallel()
+
+	var output bytes.Buffer
+	conn, err := newGSSConn(testGSSConn{output: &output}, nil, &testGSSContext{})
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, text := range []string{"first", "second"} {
+		wg.Go(func() {
+			_, err := conn.Write([]byte(text))
+			errs <- err
+		})
+	}
+	wg.Wait()
+	client := &testGSSContext{}
+	var messages []string
+	for range 2 {
+		require.NoError(t, <-errs)
+		token, err := readGSSPacket(&output)
+		require.NoError(t, err)
+		p, err := client.Unwrap(token)
+		require.NoError(t, err)
+		messages = append(messages, string(p))
+	}
+	require.ElementsMatch(t, []string{"first", "second"}, messages)
+}
+
+func TestGSSEncryptionRequiresAcceptor(t *testing.T) {
+	for _, acceptor := range []GSSAcceptor{nil, (*testGSSAcceptor)(nil)} {
+		_, err := NewServer(gssEchoHandler, GSSEncryption(acceptor))
+		require.ErrorContains(t, err, "non-nil acceptor")
+	}
+}
+
 func TestGSSEncryption(t *testing.T) {
 	t.Parallel()
 
@@ -338,7 +474,12 @@ func TestGSSEncryption(t *testing.T) {
 		_, err = conn.Write(request)
 		require.NoError(t, err)
 
-		require.Equal(t, [2]int32{42, 1337}, <-cancelled)
+		select {
+		case got := <-cancelled:
+			require.Equal(t, [2]int32{42, 1337}, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancel request was not dispatched")
+		}
 		expectClosed(t, conn)
 	})
 
@@ -354,20 +495,26 @@ func TestGSSEncryption(t *testing.T) {
 		client.Error(t, `unsupported frontend protocol 1234\.5679`)
 	})
 
+	t.Run("repeated gss request", func(t *testing.T) {
+		t.Parallel()
+
+		conn := establishGSS(t, dialGSS(t, address))
+		client := mock.NewClient(t, conn)
+		_, err := conn.Write(encryptionRequest(types.VersionGSSENC))
+		require.NoError(t, err)
+		client.Error(t, `unsupported frontend protocol 1234\.5680`)
+	})
+
 	t.Run("unencrypted data after request", func(t *testing.T) {
 		t.Parallel()
 
-		conn, err := net.Dial("tcp", address.String())
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close() })
-		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
-
-		request := encryptionRequest(types.VersionGSSENC)
-		request = binary.BigEndian.AppendUint32(request, uint32(len(testGSSInit)))
-		request = append(request, testGSSInit...)
-		_, err = conn.Write(request)
-		require.NoError(t, err)
-		expectClosed(t, conn)
+		// A single TCP write does not guarantee a single buffered read.
+		var request, response bytes.Buffer
+		request.Write(encryptionRequest(types.VersionGSSENC))
+		require.NoError(t, writeGSSPacket(&request, testGSSInit))
+		_, _, _, err := server.Handshake(testGSSConn{input: &request, output: &response})
+		require.ErrorContains(t, err, "received unencrypted data")
+		require.Zero(t, response.Len())
 	})
 
 	t.Run("invalid context token", func(t *testing.T) {
@@ -375,6 +522,9 @@ func TestGSSEncryption(t *testing.T) {
 
 		conn := dialGSS(t, address)
 		require.NoError(t, writeGSSPacket(conn, []byte("invalid")))
+		token, err := readGSSPacket(conn)
+		require.NoError(t, err)
+		require.Equal(t, testGSSError, token)
 		expectClosed(t, conn)
 	})
 
@@ -391,9 +541,8 @@ func TestGSSEncryption(t *testing.T) {
 		t.Parallel()
 
 		conn := establishGSS(t, dialGSS(t, address))
-		token, err := conn.gss.Wrap(make([]byte, gssMaxPacketSize))
+		_, err := conn.Conn.Write(binary.BigEndian.AppendUint32(nil, gssMaxPacketSize-3))
 		require.NoError(t, err)
-		require.NoError(t, writeGSSPacket(conn.Conn, token))
 		expectClosed(t, conn.Conn)
 	})
 
@@ -455,6 +604,7 @@ func TestGSSAuth(t *testing.T) {
 		client = mock.NewClient(t, conn)
 		client.HandshakeProtocol(t, types.Version30, "user", "bob")
 		client.Error(t, `GSSAPI authentication failed for user "bob"`)
+		expectClosed(t, conn)
 	})
 
 	t.Run("unencrypted connection without acceptor", func(t *testing.T) {
@@ -519,6 +669,9 @@ func TestGSSAuth(t *testing.T) {
 		client.HandshakeProtocol(t, types.Version30, "user", "alice")
 		expectGSSAuthRequest(t, client, authGSS)
 		gssResponse(t, client, []byte("invalid"))
+		require.Equal(t, testGSSError, expectGSSAuthRequest(t, client, authGSSContinue))
 		client.Error(t, `GSSAPI authentication failed for user "alice": unexpected token "invalid"`)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		expectClosed(t, conn)
 	})
 }

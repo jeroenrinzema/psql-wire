@@ -147,7 +147,9 @@ func TestLibpq(t *testing.T) {
 		}
 	}
 
-	dir := startKDC(t, testService)
+	// Do not inherit host PG* or KRB5* settings. klist output is parsed in English.
+	env := []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+	dir := startKDC(t, testService, env)
 	kt, err := keytab.Load(filepath.Join(dir, "server.keytab"))
 	require.NoError(t, err)
 
@@ -161,8 +163,10 @@ func TestLibpq(t *testing.T) {
 			return fmt.Sprintf("host=localhost hostaddr=127.0.0.1 port=%d", port)
 		},
 		run: func(t *testing.T, enctype string, args ...string) (string, error) {
-			cmd := exec.Command(args[0], args[1:]...)
-			cmd.Env = append(os.Environ(),
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+			cmd.Env = append(env,
 				"KRB5_CONFIG="+filepath.Join(dir, enctype+".conf"),
 				"KRB5CCNAME=FILE:"+filepath.Join(dir, enctype+".ccache"),
 			)
@@ -174,7 +178,7 @@ func TestLibpq(t *testing.T) {
 
 // startKDC runs kdcScript on a free port and returns the directory holding
 // the realm.
-func startKDC(t *testing.T, service string) string {
+func startKDC(t *testing.T, service string, env []string) string {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -184,6 +188,7 @@ func startKDC(t *testing.T, service string) string {
 	require.NoError(t, listener.Close())
 
 	cmd := exec.Command("sh", kdcScript, dir, fmt.Sprint(port), service)
+	cmd.Env = env
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
@@ -213,10 +218,14 @@ func startKDC(t *testing.T, service string) string {
 		ready <- false
 	}()
 
+	timeout := 30 * time.Second
+	if deadline, ok := t.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)-time.Second)
+	}
 	select {
 	case ok := <-ready:
 		require.True(t, ok, "KDC exited before it was ready")
-	case <-time.After(30 * time.Second):
+	case <-time.After(timeout):
 		t.Fatal("timed out waiting for the KDC")
 	}
 

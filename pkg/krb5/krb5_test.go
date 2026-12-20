@@ -322,6 +322,25 @@ func TestUnwrapRotatedToken(t *testing.T) {
 	require.Equal(t, "rotated", string(plaintext))
 }
 
+func TestUnwrapReservedFlags(t *testing.T) {
+	t.Parallel()
+
+	acceptor := NewAcceptor(testKeytab(t, testService))
+	client, server := acceptContext(t, acceptor, initiatorOptions{etype: etypeID.AES256_CTS_HMAC_SHA1_96, mutual: true})
+	// Simulate a sender that defines a new flag in both copies of the header.
+	header := make([]byte, wrapHeaderSize)
+	copy(header, wrapTokenID[:])
+	header[2] = flagSealed | 0x80
+	header[3] = 0xff
+	binary.BigEndian.PutUint64(header[8:], client.sendSeq)
+	message := append([]byte("hello"), header...)
+	_, ciphertext, err := client.etype.EncryptMessage(client.key.KeyValue, message, keyusage.GSSAPI_INITIATOR_SEAL)
+	require.NoError(t, err)
+	plaintext, err := server.Unwrap(append(header, ciphertext...))
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(plaintext))
+}
+
 func TestUnwrapRejectsTokens(t *testing.T) {
 	t.Parallel()
 
@@ -449,7 +468,7 @@ func TestAcceptRejectsTokens(t *testing.T) {
 		require.NoError(t, accept(t, acceptor, newInitiator(t, kt, testService, sameTime).token(t)))
 	})
 
-	t.Run("principal is taken from the ticket", func(t *testing.T) {
+	t.Run("authenticator client realm differs from ticket", func(t *testing.T) {
 		t.Parallel()
 
 		spoofed := options
@@ -457,11 +476,29 @@ func TestAcceptRejectsTokens(t *testing.T) {
 			authenticator.CRealm = "OTHER.COM"
 		}
 
-		gss, err := NewAcceptor(kt).NewContext()
-		require.NoError(t, err)
-		_, _, err = gss.Accept(newInitiator(t, kt, testService, spoofed).token(t))
-		require.NoError(t, err)
-		require.Equal(t, testClient+"@"+testRealm, gss.Principal())
+		token := newInitiator(t, kt, testService, spoofed).token(t)
+		require.ErrorContains(t, accept(t, NewAcceptor(kt), token), "authenticator realm does not match")
+	})
+
+	t.Run("realm-qualified service principal", func(t *testing.T) {
+		t.Parallel()
+
+		both := testKeytab(t, testService)
+		require.NoError(t, both.AddEntry(testService, "OTHER.COM", "other-password", time.Now(), 1, options.etype))
+		token := newInitiator(t, both, testService, options).token(t)
+		require.NoError(t, accept(t, NewAcceptor(both, ServicePrincipal(testService+"@"+testRealm)), token))
+		require.ErrorContains(t, accept(t, NewAcceptor(both, ServicePrincipal(testService+"@OTHER.COM")), token), "unexpected service realm")
+	})
+
+	t.Run("missing GSSAPI checksum", func(t *testing.T) {
+		t.Parallel()
+
+		bad := options
+		bad.authenticator = func(authenticator *types.Authenticator) {
+			authenticator.Cksum = types.Checksum{}
+		}
+		token := newInitiator(t, kt, testService, bad).token(t)
+		require.ErrorContains(t, accept(t, NewAcceptor(kt), token), "GSSAPI checksum")
 	})
 
 	t.Run("unknown service key", func(t *testing.T) {
@@ -563,13 +600,19 @@ func readPacket(conn io.Reader) ([]byte, error) {
 }
 
 // dialGSSEnc opens a GSSAPI encrypted connection to the given address.
-func dialGSSEnc(t *testing.T, kt *keytab.Keytab, address string) (net.Conn, error) {
-	conn, err := net.Dial("tcp", address)
+func dialGSSEnc(ctx context.Context, t *testing.T, kt *keytab.Keytab, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
 
 	t.Cleanup(func() { _ = conn.Close() })
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+		defer conn.SetDeadline(time.Time{}) //nolint:errcheck
+	}
 
 	request := binary.BigEndian.AppendUint32(nil, 8)
 	request = binary.BigEndian.AppendUint32(request, 80877104) // GSSENCRequest
@@ -605,7 +648,8 @@ func dialGSSEnc(t *testing.T, kt *keytab.Keytab, address string) (net.Conn, erro
 // TestGSSEncryptedConnection connects pgx through a GSSAPI encrypted
 // connection established using the Kerberos V5 mechanism.
 func TestGSSEncryptedConnection(t *testing.T) {
-	t.Parallel()
+	// pgx consults the user's service file even with an explicit host and port.
+	t.Setenv("PGSERVICE", "")
 
 	kt := testKeytab(t, testService)
 	acceptor := NewAcceptor(kt, ServicePrincipal(testService))
@@ -652,7 +696,7 @@ func TestGSSEncryptedConnection(t *testing.T) {
 	config, err := pgx.ParseConfig(fmt.Sprintf("postgres://%s@%s/postgres?sslmode=disable", testClient, listener.Addr()))
 	require.NoError(t, err)
 	config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return dialGSSEnc(t, kt, address)
+		return dialGSSEnc(ctx, t, kt, network, address)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

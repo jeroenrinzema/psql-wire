@@ -48,6 +48,7 @@ type GSSContext interface {
 	// Accept processes a context token received from the client, like
 	// gss_accept_sec_context. It returns the token, if any, to send back to
 	// the client and reports whether the context has been established.
+	// A non-empty output token is sent even when Accept returns an error.
 	Accept(token []byte) (output []byte, established bool, err error)
 	// Principal returns the name of the authenticated client principal, such
 	// as "alice@EXAMPLE.COM". It is only called once the context has been
@@ -175,10 +176,7 @@ func acceptGSSContext(conn io.Writer, reader io.Reader, gss GSSContext) error {
 			return err
 		}
 
-		output, established, err := gss.Accept(token)
-		if err != nil {
-			return fmt.Errorf("could not accept GSSAPI security context: %w", err)
-		}
+		output, established, acceptErr := gss.Accept(token)
 
 		if len(output) > 0 {
 			if len(output) > gssAuthPacketSize-4 {
@@ -193,6 +191,9 @@ func acceptGSSContext(conn io.Writer, reader io.Reader, gss GSSContext) error {
 			}
 		}
 
+		if acceptErr != nil {
+			return fmt.Errorf("could not accept GSSAPI security context: %w", acceptErr)
+		}
 		if established {
 			return nil
 		}
@@ -211,12 +212,12 @@ type gssConn struct {
 
 	rmu       sync.Mutex
 	source    io.Reader // the encrypted data stream
-	header    [4]byte
-	packet    []byte
-	plaintext []byte // decrypted data that has not been read yet
+	packet    []byte    // header and token bytes received so far
+	plaintext []byte    // decrypted data that has not been read yet
 
-	wmu sync.Mutex
-	out []byte // encrypted packets waiting to be written
+	wmu      sync.Mutex
+	out      []byte // encrypted packets waiting to be written
+	writeErr error
 }
 
 // newGSSConn constructs a GSSAPI encrypted connection reading the encrypted
@@ -258,32 +259,41 @@ func (conn *gssConn) Read(p []byte) (int, error) {
 
 // readPacket reads and decrypts the next packet sent by the client.
 func (conn *gssConn) readPacket() error {
-	_, err := io.ReadFull(conn.source, conn.header[:])
-	if err != nil {
-		return err
+	if conn.packet == nil {
+		conn.packet = make([]byte, 0, gssMaxPacketSize)
 	}
 
-	size := binary.BigEndian.Uint32(conn.header[:])
+	if len(conn.packet) < 4 {
+		if err := conn.readTo(4); err != nil {
+			return err
+		}
+	}
+
+	size := binary.BigEndian.Uint32(conn.packet)
 	if size > gssMaxPacketSize-4 {
 		return fmt.Errorf("oversize GSSAPI packet sent by the client (%d > %d)", size, gssMaxPacketSize-4)
 	}
 
-	if conn.packet == nil {
-		conn.packet = make([]byte, gssMaxPacketSize-4)
-	}
-
-	packet := conn.packet[:size]
-	_, err = io.ReadFull(conn.source, packet)
-	if err != nil {
+	if err := conn.readTo(4 + int(size)); err != nil {
 		return err
 	}
 
-	conn.plaintext, err = conn.gss.Unwrap(packet)
+	plaintext, err := conn.gss.Unwrap(conn.packet[4:])
+	conn.packet = conn.packet[:0]
 	if err != nil {
 		return fmt.Errorf("GSSAPI unwrap error: %w", err)
 	}
 
+	conn.plaintext = plaintext
 	return nil
+}
+
+// Keep partial frames across deadlines so the next Read resumes at the
+// first unread byte, even if the length word itself was interrupted.
+func (conn *gssConn) readTo(size int) error {
+	n, err := io.ReadFull(conn.source, conn.packet[len(conn.packet):size])
+	conn.packet = conn.packet[:len(conn.packet)+n]
+	return err
 }
 
 // Write encrypts the given data and writes it to the connection. Data that
@@ -292,6 +302,21 @@ func (conn *gssConn) Write(p []byte) (int, error) {
 	conn.wmu.Lock()
 	defer conn.wmu.Unlock()
 
+	if conn.writeErr != nil {
+		return 0, conn.writeErr
+	}
+
+	// Wrap advances the mechanism's sequence number. Once a packet fails
+	// we cannot retry it or send a later packet on this stream.
+	n, err := conn.write(p)
+	if err != nil {
+		conn.out = nil
+		conn.writeErr = err
+	}
+	return n, err
+}
+
+func (conn *gssConn) write(p []byte) (int, error) {
 	var written, flushed int
 	for written < len(p) {
 		size := min(len(p)-written, conn.maxPlaintext)
@@ -309,12 +334,22 @@ func (conn *gssConn) Write(p []byte) (int, error) {
 		written += size
 
 		if len(conn.out) >= gssFlushSize || written == len(p) {
-			_, err = conn.Conn.Write(conn.out)
-			conn.out = conn.out[:0]
+			n, err := conn.Conn.Write(conn.out)
 			if err != nil {
+				// Count only complete frames. All but the last carry
+				// maxPlaintext bytes, regardless of the token overhead.
+				for sent := conn.out[:n]; len(sent) >= 4; {
+					frame := 4 + int(binary.BigEndian.Uint32(sent))
+					if len(sent) < frame {
+						break
+					}
+					flushed += min(conn.maxPlaintext, written-flushed)
+					sent = sent[frame:]
+				}
 				return flushed, err
 			}
 
+			conn.out = conn.out[:0]
 			flushed = written
 		}
 	}
@@ -393,10 +428,7 @@ func gssAuthExchange(writer *buffer.Writer, reader *buffer.Reader, acceptor GSSA
 			return "", fmt.Errorf("expected GSS response, got message type %q", t)
 		}
 
-		output, established, err := gss.Accept(reader.Msg)
-		if err != nil {
-			return "", err
-		}
+		output, established, acceptErr := gss.Accept(reader.Msg)
 
 		if len(output) > 0 {
 			writer.Start(types.ServerAuth)
@@ -408,6 +440,9 @@ func gssAuthExchange(writer *buffer.Writer, reader *buffer.Reader, acceptor GSSA
 			}
 		}
 
+		if acceptErr != nil {
+			return "", acceptErr
+		}
 		if established {
 			return gss.Principal(), nil
 		}

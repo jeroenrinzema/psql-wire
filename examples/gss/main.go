@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 
 	"github.com/jcmturner/gokrb5/v8/keytab"
 	wire "github.com/jeroenrinzema/psql-wire"
@@ -13,11 +12,11 @@ import (
 )
 
 // This example accepts GSSAPI encrypted connections using the keys of the
-// postgres/<host> service principal stored inside the keytab referenced by
+// postgres/db.example.com@EXAMPLE.COM service principal in the keytab referenced by
 // KRB5_KTNAME (./postgres.keytab by default). Connect using a Kerberos ticket:
 //
-//	kinit alice
-//	psql "host=<host> user=alice gssencmode=require"
+//	kinit alice@EXAMPLE.COM
+//	psql "host=db.example.com hostaddr=127.0.0.1 user=alice gssencmode=require"
 func main() {
 	err := run()
 	if err != nil {
@@ -38,7 +37,7 @@ func run() error {
 		return err
 	}
 
-	acceptor := krb5.NewAcceptor(kt)
+	acceptor := krb5.NewAcceptor(kt, krb5.ServicePrincipal("postgres/db.example.com@EXAMPLE.COM"))
 	server, err := wire.NewServer(handler,
 		wire.Logger(logger),
 		wire.GSSEncryption(acceptor),
@@ -55,8 +54,7 @@ func run() error {
 // validate only allows principals to connect as the user matching their name,
 // such as alice@EXAMPLE.COM connecting as alice.
 func validate(ctx context.Context, database, username, principal string) (context.Context, bool, error) {
-	name, _, _ := strings.Cut(principal, "@")
-	return ctx, name == username, nil
+	return ctx, principal == username+"@EXAMPLE.COM", nil
 }
 
 func handler(ctx context.Context, query wire.Query) (wire.PreparedStatements, error) {

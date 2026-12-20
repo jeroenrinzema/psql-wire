@@ -50,12 +50,14 @@ import (
 type Option func(*Acceptor)
 
 // ServicePrincipal restricts the acceptor to tickets issued for the given
-// service principal, such as "postgres/db.example.com". By default tickets
-// for any service principal inside the keytab are accepted.
+// service principal, such as "postgres/db.example.com@EXAMPLE.COM". If the
+// realm is omitted, the name matches in any realm in the keytab. By default
+// tickets for any service principal inside the keytab are accepted.
 func ServicePrincipal(name string) Option {
 	return func(acceptor *Acceptor) {
-		principal, _ := types.ParseSPNString(name)
+		principal, realm := types.ParseSPNString(name)
 		acceptor.principal = &principal
+		acceptor.realm = realm
 	}
 }
 
@@ -72,6 +74,7 @@ func MaxClockSkew(skew time.Duration) Option {
 type Acceptor struct {
 	keytab    *keytab.Keytab
 	principal *types.PrincipalName
+	realm     string
 	clockSkew time.Duration
 	replays   replayCache
 }
@@ -93,6 +96,9 @@ func NewAcceptor(kt *keytab.Keytab, options ...Option) *Acceptor {
 
 // NewContext constructs a new security context for a single connection.
 func (acceptor *Acceptor) NewContext() (wire.GSSContext, error) {
+	if acceptor == nil || acceptor.keytab == nil {
+		return nil, errors.New("a Kerberos acceptor requires a keytab")
+	}
 	return &secContext{acceptor: acceptor}, nil
 }
 
@@ -193,6 +199,10 @@ func (ctx *secContext) Accept(token []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("ticket issued for unexpected service principal %q", apReq.Ticket.SName.PrincipalNameString())
 	}
 
+	if realm := ctx.acceptor.realm; realm != "" && apReq.Ticket.Realm != realm {
+		return nil, false, fmt.Errorf("ticket issued for unexpected service realm %q", apReq.Ticket.Realm)
+	}
+
 	// Verify decrypts the ticket and authenticator and checks their validity
 	// and the clock skew.
 	ok, err := apReq.Verify(ctx.acceptor.keytab, ctx.acceptor.clockSkew, types.HostAddress{}, nil)
@@ -202,6 +212,12 @@ func (ctx *secContext) Accept(token []byte) ([]byte, bool, error) {
 
 	if !ok {
 		return nil, false, errors.New("AP-REQ is not valid")
+	}
+
+	// Verify compares the client names, but not their realms (RFC 4120 §3.2.3).
+	ticket := apReq.Ticket.DecryptedEncPart
+	if apReq.Authenticator.CRealm != ticket.CRealm {
+		return nil, false, errors.New("authenticator realm does not match the ticket's client realm")
 	}
 
 	// An authenticator is accepted while its timestamp is within the clock
@@ -252,9 +268,6 @@ func (ctx *secContext) Accept(token []byte) ([]byte, bool, error) {
 		ctx.sendSeq = ctx.recvSeq
 	}
 
-	// The client name is taken from the ticket issued by the KDC. The realm
-	// inside the authenticator is not verified.
-	ticket := apReq.Ticket.DecryptedEncPart
 	ctx.principal = ticket.CName.PrincipalNameString() + "@" + ticket.CRealm
 	ctx.key = key
 	ctx.etype = et
@@ -312,7 +325,9 @@ func (ctx *secContext) Unwrap(token []byte) ([]byte, error) {
 	}
 
 	fromAcceptor := ctx.initiator
-	if token[2] != ctx.tokenFlags(fromAcceptor) {
+	// RFC 4121 §4.2.2: receivers ignore reserved flag bits.
+	const definedFlags = flagSentByAcceptor | flagSealed | flagAcceptorSubkey
+	if token[2]&definedFlags != ctx.tokenFlags(fromAcceptor) {
 		if token[2]&flagSealed == 0 {
 			return nil, errors.New("wrap token is not protected with confidentiality")
 		}

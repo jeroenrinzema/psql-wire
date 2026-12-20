@@ -61,12 +61,14 @@ func TestLibpqContainer(t *testing.T) {
 			return
 		}
 
+		defer reader.Close() //nolint:errcheck
 		log, _ := io.ReadAll(reader)
 		t.Logf("kdc.log:\n%s", log)
 	})
 
 	reader, err := container.CopyFileFromContainer(ctx, "/kdc/server.keytab")
 	require.NoError(t, err)
+	defer reader.Close() //nolint:errcheck
 	b, err := io.ReadAll(reader)
 	require.NoError(t, err)
 

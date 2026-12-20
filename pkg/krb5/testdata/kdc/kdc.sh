@@ -72,7 +72,7 @@ export KRB5_CONFIG="$dir/krb5.conf" KRB5_KDC_PROFILE="$dir/kdc.conf"
 kdb5_util create -s -r "$realm" -P master-password > /dev/null
 kadmin.local -r "$realm" -q "addprinc -pw alice-password alice" > /dev/null
 kadmin.local -r "$realm" -q "addprinc -randkey $service" > /dev/null
-kadmin.local -r "$realm" -q "ktadd -k $dir/server.keytab $service" > /dev/null
+kadmin.local -r "$realm" ktadd -k "$dir/server.keytab" "$service" > /dev/null
 
 krb5kdc -n -r "$realm" &
 kdc=$!
