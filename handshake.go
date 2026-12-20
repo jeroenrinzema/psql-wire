@@ -18,32 +18,61 @@ import (
 
 // Handshake performs the connection handshake and returns the connection
 // version and a buffered reader to read incoming messages send by the client.
+//
+// Matching the PostgreSQL backend, a client may send at most one SSLRequest
+// and one GSSENCRequest (in either order) before its startup or cancel
+// message. A repeated encryption request is not negotiated again: it is
+// returned as the connection version, which is then rejected as an
+// unsupported protocol version.
 func (srv *Server) Handshake(conn net.Conn) (_ net.Conn, version types.Version, reader *buffer.Reader, err error) {
 	reader = buffer.NewReader(srv.logger, conn, srv.BufferedMsgSize)
-	version, err = srv.readVersion(reader)
-	if err != nil {
-		return conn, version, reader, err
-	}
 
-	// TODO: support GSS encryption
-	//
-	// `psql-wire` currently does not support GSS encrypted connections. The GSS
-	// authentication API is supported inside the PostgreSQL wire protocol and
-	// API's should be made available to support these type of connections.
-	// https://www.postgresql.org/docs/current/gssapi-auth.html
-	// https://www.postgresql.org/docs/current/protocol-flow.html#id-1.10.6.7.13
-	if version == types.VersionGSSENC {
-		_, err := conn.Write([]byte{'N'})
+	var sslDone, gssDone, upgraded bool
+	for {
+		version, err = srv.readVersion(reader)
 		if err != nil {
 			return conn, version, reader, err
 		}
 
-		return srv.Handshake(conn)
+		if version == types.VersionGSSENC && !gssDone {
+			// TODO: support GSS encryption
+			//
+			// `psql-wire` currently does not support GSS encrypted connections. The GSS
+			// authentication API is supported inside the PostgreSQL wire protocol and
+			// API's should be made available to support these type of connections.
+			// https://www.postgresql.org/docs/current/gssapi-auth.html
+			// https://www.postgresql.org/docs/current/protocol-flow.html#id-1.10.6.7.13
+			_, err = conn.Write([]byte{'N'})
+			if err != nil {
+				return conn, version, reader, err
+			}
+
+			gssDone = true
+			continue
+		}
+
+		if version == types.VersionSSLRequest && !sslDone {
+			conn, reader, upgraded, err = srv.potentialConnUpgrade(conn, reader)
+			if err != nil {
+				return conn, version, reader, err
+			}
+
+			// GSS encryption cannot be negotiated inside a TLS connection.
+			sslDone = true
+			gssDone = gssDone || upgraded
+			continue
+		}
+
+		break
 	}
 
-	conn, reader, version, err = srv.potentialConnUpgrade(conn, reader, version)
-	if err != nil {
-		return conn, version, reader, err
+	if !upgraded && srv.ClientAuth == tls.RequireAndVerifyClientCert {
+		srv.logger.Warn("client is requesting nil TLS, but the server mandates TLS")
+		return conn, version, reader, fmt.Errorf("client is requesting nil TLS, but the server mandates TLS")
+	}
+
+	if version == types.VersionCancel && sslDone && !upgraded {
+		return conn, version, reader, errors.New("unexpected cancel version after upgrading the client connection")
 	}
 
 	if version == types.VersionCancel {
@@ -292,34 +321,26 @@ func (srv *Server) writeParameters(ctx context.Context, writer *buffer.Writer, p
 	return setServerParameters(ctx, params), nil
 }
 
-// potentialConnUpgrade potentially upgrades the given connection using TLS
-// if the client requests for it. The connection upgrade is ignored if the
-// server does not support a secure connection.
-func (srv *Server) potentialConnUpgrade(conn net.Conn, reader *buffer.Reader, version types.Version) (_ net.Conn, _ *buffer.Reader, _ types.Version, err error) {
-	if version != types.VersionSSLRequest {
-		if srv.ClientAuth == tls.RequireAndVerifyClientCert {
-			srv.logger.Warn("client is requesting nil TLS, but the server mandates TLS")
-			return conn, reader, version, fmt.Errorf("client is requesting nil TLS, but the server mandates TLS")
-		}
-
-		return conn, reader, version, nil
-	}
-
+// potentialConnUpgrade answers an SSLRequest and upgrades the given connection
+// using TLS when the server supports a secure connection. The connection
+// upgrade is declined if the server does not possess any TLS certificates.
+func (srv *Server) potentialConnUpgrade(conn net.Conn, reader *buffer.Reader) (_ net.Conn, _ *buffer.Reader, upgraded bool, err error) {
 	srv.logger.Debug("attempting to upgrade the client to a TLS connection")
 
 	if srv.TLSConfig == nil || len(srv.TLSConfig.Certificates) == 0 {
 		if srv.ClientAuth == tls.RequireAndVerifyClientCert {
 			srv.logger.Warn("server mandates TLS, but does not possess the requisite certificates")
-			return conn, reader, version, fmt.Errorf("server mandates TLS, but does not possess the requisite certificates")
+			return conn, reader, false, fmt.Errorf("server mandates TLS, but does not possess the requisite certificates")
 		}
 
 		srv.logger.Debug("no TLS certificates available continuing with a insecure connection")
-		return srv.sslUnsupported(conn, reader, version)
+		_, err = conn.Write(sslUnsupported)
+		return conn, reader, false, err
 	}
 
 	_, err = conn.Write(sslSupported)
 	if err != nil {
-		return conn, reader, version, err
+		return conn, reader, false, err
 	}
 
 	// NOTE: initialize the TLS connection and construct a new buffered
@@ -327,32 +348,6 @@ func (srv *Server) potentialConnUpgrade(conn net.Conn, reader *buffer.Reader, ve
 	conn = tls.Server(conn, srv.TLSConfig)
 	reader = buffer.NewReader(srv.logger, conn, srv.BufferedMsgSize)
 
-	version, err = srv.readVersion(reader)
-	if err != nil {
-		return conn, reader, version, err
-	}
-
 	srv.logger.Debug("connection has been upgraded successfully")
-	return conn, reader, version, err
-}
-
-// sslUnsupported announces to the PostgreSQL client that we are unable to
-// upgrade the connection to a secure connection at this time. The client
-// version is read again once the insecure connection has been announced.
-func (srv *Server) sslUnsupported(conn net.Conn, reader *buffer.Reader, version types.Version) (_ net.Conn, _ *buffer.Reader, _ types.Version, err error) {
-	_, err = conn.Write(sslUnsupported)
-	if err != nil {
-		return conn, reader, version, err
-	}
-
-	version, err = srv.readVersion(reader)
-	if err != nil {
-		return conn, reader, version, err
-	}
-
-	if version == types.VersionCancel {
-		return conn, reader, version, errors.New("unexpected cancel version after upgrading the client connection")
-	}
-
-	return conn, reader, version, nil
+	return conn, reader, true, nil
 }
